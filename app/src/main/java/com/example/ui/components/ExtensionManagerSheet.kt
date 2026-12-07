@@ -343,7 +343,7 @@ private fun ExtensionRowCard(
                     ""
                 }
                 Text(
-                    text = "T1 & T2 + Iframes • ${ext.contentScripts.sumOf { it.jsFiles.size }} script(s)$bgBadge",
+                    text = "Muse AI (T1 & T2 + Iframes) • ${ext.contentScripts.sumOf { it.jsFiles.size }} script(s)$bgBadge",
                     style = MaterialTheme.typography.labelSmall,
                     color = if (ext.enabled) NeonGreen else TextMuted,
                 )

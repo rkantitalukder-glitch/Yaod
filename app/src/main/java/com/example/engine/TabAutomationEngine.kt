@@ -66,6 +66,7 @@ class TabAutomationEngine(
 
     private val virtualTabIdCounter = AtomicInteger(tabIndex * 100)
     private var activeVirtualTabId: Int = tabIndex
+    @Volatile
     private var currentUrl: String = "about:blank"
     private var currentStatus: String = "complete"
     private var mediaBlockEnabled: Boolean = false
@@ -221,6 +222,7 @@ class TabAutomationEngine(
                 if (
                     !request.isForMainFrame &&
                     extensionManager.hasEnabledExtensions() &&
+                    isExtensionAllowedForCurrentTab(reqUrl) &&
                     isHtmlIframeRequest(request, reqUrl) &&
                     extensionManager.hasIframeMatchingExtension(reqUrl)
                 ) {
@@ -400,16 +402,37 @@ class TabAutomationEngine(
         mainHandler.post {
             val url = currentUrl
             if (url.startsWith("http://") || url.startsWith("https://")) {
-                injectExtensions(url, "document_start", force = true)
-                injectExtensions(url, "document_end", force = true)
-                injectExtensions(url, "document_idle", force = true)
-                appendLocalLog("Re-injected active extension(s) into T$tabIndex.")
+                if (isExtensionAllowedForCurrentTab(url)) {
+                    injectExtensions(url, "document_start", force = true)
+                    injectExtensions(url, "document_end", force = true)
+                    injectExtensions(url, "document_idle", force = true)
+                    appendLocalLog("Re-injected active extension(s) into T$tabIndex (Muse AI).")
+                } else {
+                    appendLocalLog("[EXT] Waiting for Muse AI — extension activates after entering Muse AI.")
+                }
             }
         }
     }
 
+    private fun isExtensionAllowedForCurrentTab(frameOrPageUrl: String): Boolean {
+        val topUrl = currentUrl.lowercase()
+        val targetUrl = frameOrPageUrl.lowercase()
+        val step = _uiState.value.currentStep.lowercase()
+
+        val inMuseStep = step == "open_muse" ||
+            step == "fill_muse_email" ||
+            step == "click_continue_muse" ||
+            step == "fill_muse_code" ||
+            step == "handle_verification_and_selfie" ||
+            step == "waitlist_check"
+
+        val onMuseDomain = topUrl.contains("muse.ai") || targetUrl.contains("muse.ai")
+        return inMuseStep || onMuseDomain
+    }
+
     private fun injectExtensions(url: String, stage: String, force: Boolean = false) {
         if (!url.startsWith("http://") && !url.startsWith("https://")) return
+        if (!isExtensionAllowedForCurrentTab(url)) return
         val payloads = extensionManager.buildInjectionPayloadsForUrl(url, stage, tabIndex)
         if (payloads.isEmpty()) return
         mainHandler.post {
@@ -421,6 +444,24 @@ class TabAutomationEngine(
                 }
                 targetWebView.evaluateJavascript(finalCode, null)
             }
+        }
+    }
+
+    private fun maybeInjectOnMuseStepTransition(prevStep: String, newStep: String) {
+        if (prevStep == newStep) return
+        val s = newStep.lowercase()
+        val isMuse = s == "open_muse" ||
+            s == "fill_muse_email" ||
+            s == "click_continue_muse" ||
+            s == "fill_muse_code" ||
+            s == "handle_verification_and_selfie" ||
+            s == "waitlist_check"
+        if (!isMuse) return
+        val url = currentUrl
+        if (url.startsWith("http://") || url.startsWith("https://")) {
+            injectExtensions(url, "document_start")
+            injectExtensions(url, "document_end")
+            injectExtensions(url, "document_idle")
         }
     }
 
@@ -552,6 +593,10 @@ class TabAutomationEngine(
             msgJson: String,
             senderUrl: String,
         ) {
+            if (!isExtensionAllowedForCurrentTab(senderUrl)) {
+                extensionBackgroundHost.pollReply(reqId)
+                return
+            }
             extensionBackgroundHost.dispatchRuntimeMessage(
                 extId = extId,
                 tabIndex = fromTabIndex,
@@ -872,8 +917,9 @@ class TabAutomationEngine(
                     val ts = obj.optString("timestamp")
                     val id = obj.optLong("id", System.currentTimeMillis())
                     val stateObj = obj.optJSONObject("state")
+                    val prevStep = _uiState.value.currentStep
+                    val stepNow = stateObj?.optString("currentStep") ?: prevStep
                     _uiState.update { st ->
-                        val stepNow = stateObj?.optString("currentStep") ?: st.currentStep
                         val countNow = stateObj?.optInt("taskCount", st.taskCount) ?: st.taskCount
                         val runningNow = stateObj?.optBoolean("isRunning", st.isRunning) ?: st.isRunning
                         val newEntry = LogEntry(
@@ -890,21 +936,27 @@ class TabAutomationEngine(
                             logs = deduped,
                         )
                     }
+                    maybeInjectOnMuseStepTransition(prevStep, stepNow)
                 }
                 "stateUpdate" -> {
                     val stateObj = obj.optJSONObject("state") ?: return
+                    val prevStep = _uiState.value.currentStep
+                    val nextStep = stateObj.optString("currentStep", prevStep)
                     _uiState.update { st ->
                         st.copy(
                             isRunning = stateObj.optBoolean("isRunning", st.isRunning),
                             taskCount = stateObj.optInt("taskCount", st.taskCount),
-                            currentStep = stateObj.optString("currentStep", st.currentStep),
+                            currentStep = nextStep,
                         )
                     }
+                    maybeInjectOnMuseStepTransition(prevStep, nextStep)
                 }
                 "step" -> {
                     val name = obj.optString("name")
                     if (name.isNotBlank()) {
+                        val prevStep = _uiState.value.currentStep
                         _uiState.update { it.copy(currentStep = name) }
+                        maybeInjectOnMuseStepTransition(prevStep, name)
                     }
                 }
                 "count" -> {
