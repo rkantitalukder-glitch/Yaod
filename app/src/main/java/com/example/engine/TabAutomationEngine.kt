@@ -19,6 +19,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.webkit.Profile
 import androidx.webkit.ProfileStore
+import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -75,6 +76,7 @@ class TabAutomationEngine(
     private var controllerReady: Boolean = false
     private val pendingControllerCommands = mutableListOf<String>()
     private val pendingExecTimeouts = ConcurrentHashMap<String, Runnable>()
+    private val docStartHandlers = mutableListOf<ScriptHandler>()
     private var localLogSeq = 0L
 
     val targetWebView: WebView = createTargetWebView()
@@ -123,6 +125,7 @@ class TabAutomationEngine(
             )
         )
         loadController()
+        refreshRegisteredExtensions()
     }
 
     private fun getCookieManager(): CookieManager {
@@ -171,7 +174,9 @@ class TabAutomationEngine(
             mediaPlaybackRequiresUserGesture = false
             setSupportMultipleWindows(false)
             javaScriptCanOpenWindowsAutomatically = true
-            userAgentString = userAgentString.replace("; wv", "")
+            userAgentString = userAgentString
+                .replace("; wv", "")
+                .replace(Regex("Version/\\d+\\.\\d+\\s*"), "")
         }
 
         wv.addJavascriptInterface(TargetExecBridge(), "__AndroidExecBridge")
@@ -219,48 +224,6 @@ class TabAutomationEngine(
                     }
                 }
 
-                if (
-                    !request.isForMainFrame &&
-                    extensionManager.hasEnabledExtensions() &&
-                    isExtensionAllowedForCurrentTab(reqUrl) &&
-                    isHtmlIframeRequest(request, reqUrl) &&
-                    extensionManager.hasIframeMatchingExtension(reqUrl)
-                ) {
-                    val bundle = extensionManager.buildIframeScriptBundleForUrl(reqUrl, tabIndex)
-                    if (!bundle.isNullOrBlank()) {
-                        val cm = getCookieManager()
-                        val cookieHeader = runCatching { cm.getCookie(reqUrl) }.getOrNull()
-                        val resp = httpClient.fetchForWebView(reqUrl, request.requestHeaders, cookieHeader)
-                        if (resp != null) {
-                            resp.setCookies.forEach { cookieLine ->
-                                runCatching { cm.setCookie(reqUrl, cookieLine) }
-                            }
-                            if (resp.mimeType.contains("html", ignoreCase = true)) {
-                                val charset = runCatching { java.nio.charset.Charset.forName(resp.encoding) }
-                                    .getOrDefault(Charsets.UTF_8)
-                                val htmlText = String(resp.bodyBytes, charset)
-                                val injectedHtml = injectScriptIntoHtml(htmlText, bundle)
-                                return WebResourceResponse(
-                                    "text/html",
-                                    "utf-8",
-                                    resp.code,
-                                    resp.reasonPhrase,
-                                    resp.headers,
-                                    ByteArrayInputStream(injectedHtml.toByteArray(Charsets.UTF_8)),
-                                )
-                            } else {
-                                return WebResourceResponse(
-                                    resp.mimeType,
-                                    resp.encoding,
-                                    resp.code,
-                                    resp.reasonPhrase,
-                                    resp.headers,
-                                    ByteArrayInputStream(resp.bodyBytes),
-                                )
-                            }
-                        }
-                    }
-                }
                 return super.shouldInterceptRequest(view, request)
             }
 
@@ -271,7 +234,9 @@ class TabAutomationEngine(
                 currentStatus = "loading"
                 _uiState.update { it.copy(currentUrl = safeUrl, isPageLoading = true) }
                 dispatchTabUpdatedToController("loading", safeUrl)
-                injectExtensions(safeUrl, "document_start")
+                if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                    injectExtensions(safeUrl, "document_start")
+                }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -281,7 +246,17 @@ class TabAutomationEngine(
                 currentStatus = "complete"
                 _uiState.update { it.copy(currentUrl = safeUrl, isPageLoading = false) }
 
-                // Enforce non-zoomable fit-to-width viewport inside the half-width pane
+                // Responsive fit-to-pane viewport with zoom disabled so wide widgets (e.g. reCAPTCHA) never clip
+                val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+                val rawWidthDp = (view?.width ?: 0) / density
+                val paneWidthDp = if (rawWidthDp < 80f) 185f else rawWidthDp
+                val viewportContent = if (paneWidthDp < 390f) {
+                    val fitScale = String.format(Locale.US, "%.3f", (paneWidthDp / 430f).coerceIn(0.32f, 0.95f))
+                    "width=430, initial-scale=$fitScale, minimum-scale=$fitScale, maximum-scale=$fitScale, user-scalable=no"
+                } else {
+                    "width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no"
+                }
+
                 view?.evaluateJavascript(
                     """
                     (function() {
@@ -293,11 +268,10 @@ class TabAutomationEngine(
                           if (document.head) document.head.appendChild(meta);
                         }
                         if (meta) {
-                          meta.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no';
+                          meta.content = '$viewportContent';
                         }
                         if (document.documentElement) {
                           document.documentElement.style.touchAction = 'pan-x pan-y';
-                          document.documentElement.style.overflowX = 'hidden';
                         }
                       } catch (e) {}
                     })();
@@ -305,9 +279,11 @@ class TabAutomationEngine(
                     null
                 )
 
-                injectExtensions(safeUrl, "document_start")
-                injectExtensions(safeUrl, "document_end")
-                injectExtensions(safeUrl, "document_idle")
+                if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                    injectExtensions(safeUrl, "document_start")
+                    injectExtensions(safeUrl, "document_end")
+                    injectExtensions(safeUrl, "document_idle")
+                }
                 dispatchTabUpdatedToController("complete", safeUrl)
             }
         }
@@ -398,7 +374,28 @@ class TabAutomationEngine(
         _uiState.update { it.copy(viewOverride = override) }
     }
 
+    fun refreshRegisteredExtensions() {
+        mainHandler.post {
+            docStartHandlers.forEach { runCatching { it.remove() } }
+            docStartHandlers.clear()
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                val scripts = extensionManager.buildDocumentStartScripts(tabIndex)
+                for ((_, jsCode) in scripts) {
+                    runCatching {
+                        val handler = WebViewCompat.addDocumentStartJavaScript(
+                            targetWebView,
+                            jsCode,
+                            setOf("*"),
+                        )
+                        docStartHandlers.add(handler)
+                    }
+                }
+            }
+        }
+    }
+
     fun triggerManualExtensionReinject() {
+        refreshRegisteredExtensions()
         mainHandler.post {
             val url = currentUrl
             if (url.startsWith("http://") || url.startsWith("https://")) {
@@ -466,45 +463,7 @@ class TabAutomationEngine(
     }
 
     private fun isHtmlIframeRequest(request: WebResourceRequest, url: String): Boolean {
-        val headers = request.requestHeaders ?: emptyMap()
-        val secDest = headers.entries.firstOrNull { it.key.equals("Sec-Fetch-Dest", ignoreCase = true) }?.value ?: ""
-        if (secDest.equals("iframe", ignoreCase = true) ||
-            secDest.equals("frame", ignoreCase = true) ||
-            secDest.equals("document", ignoreCase = true)
-        ) {
-            return true
-        }
-        val accept = headers.entries.firstOrNull { it.key.equals("Accept", ignoreCase = true) }?.value ?: ""
-        if (accept.contains("text/html", ignoreCase = true)) {
-            return true
-        }
-        val lower = url.substringBefore('?').lowercase()
-        val isStatic = lower.endsWith(".js") || lower.endsWith(".css") || lower.endsWith(".png") ||
-            lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".gif") ||
-            lower.endsWith(".svg") || lower.endsWith(".webp") || lower.endsWith(".woff2") ||
-            lower.endsWith(".woff") || lower.endsWith(".json") || lower.endsWith(".wasm")
-        return !isStatic && (
-            lower.contains("recaptcha") ||
-                lower.contains("hcaptcha") ||
-                lower.contains("turnstile") ||
-                lower.contains("challenges.cloudflare") ||
-                lower.contains("arkose")
-            )
-    }
-
-    private fun injectScriptIntoHtml(html: String, scriptJs: String): String {
-        val tag = "<script data-meta-ext=\"1\">\n$scriptJs\n</script>"
-        val headMatch = Regex("<head(?:\\s[^>]*)?>", RegexOption.IGNORE_CASE).find(html)
-        if (headMatch != null) {
-            val pos = headMatch.range.last + 1
-            return html.substring(0, pos) + tag + html.substring(pos)
-        }
-        val htmlMatch = Regex("<html(?:\\s[^>]*)?>", RegexOption.IGNORE_CASE).find(html)
-        if (htmlMatch != null) {
-            val pos = htmlMatch.range.last + 1
-            return html.substring(0, pos) + tag + html.substring(pos)
-        }
-        return tag + html
+        return false
     }
 
     private fun sendControllerCommand(msg: JSONObject) {
@@ -584,6 +543,16 @@ class TabAutomationEngine(
     }
 
     private inner class ExtBridge {
+        @JavascriptInterface
+        fun shouldInjectFrame(frameOrPageUrl: String): Boolean {
+            return isExtensionAllowedForCurrentTab(frameOrPageUrl)
+        }
+
+        @JavascriptInterface
+        fun matchesRule(extId: String, ruleIndex: Int, url: String, isTopFrame: Boolean): Boolean {
+            return extensionManager.matchesContentScriptRule(extId, ruleIndex, url, isTopFrame)
+        }
+
         @JavascriptInterface
         fun sendRuntimeMessage(
             extId: String,

@@ -161,6 +161,8 @@ class MetaAutoViewModel(application: Application) : AndroidViewModel(application
         val updated = extensionManager.setExtensionEnabled(id, enabled)
         _extensions.value = updated
         extensionBackgroundHost.syncExtensions(updated)
+        tab1Engine.refreshRegisteredExtensions()
+        tab2Engine.refreshRegisteredExtensions()
         if (enabled) {
             tab1Engine.triggerManualExtensionReinject()
             tab2Engine.triggerManualExtensionReinject()
@@ -171,6 +173,8 @@ class MetaAutoViewModel(application: Application) : AndroidViewModel(application
         val updated = extensionManager.deleteExtension(id)
         _extensions.value = updated
         extensionBackgroundHost.syncExtensions(updated)
+        tab1Engine.refreshRegisteredExtensions()
+        tab2Engine.refreshRegisteredExtensions()
         _statusBanner.value = "Removed extension."
     }
 
@@ -178,6 +182,8 @@ class MetaAutoViewModel(application: Application) : AndroidViewModel(application
         val updated = extensionManager.updateExtensionStorage(id, storageJson)
         _extensions.value = updated
         extensionBackgroundHost.notifyStorageChanged(id, storageJson)
+        tab1Engine.refreshRegisteredExtensions()
+        tab2Engine.refreshRegisteredExtensions()
         _statusBanner.value = "Extension settings saved for T1 & T2."
         tab1Engine.triggerManualExtensionReinject()
         tab2Engine.triggerManualExtensionReinject()

@@ -154,36 +154,26 @@ fun TopControlPanel(
                             modifier = Modifier.size(18.dp),
                         )
                     }
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "META AUTO PRO",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
                             Text(
-                                text = "META AUTO PRO",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = TextPrimary,
+                                text = if (isAnyTabRunning) "T1+T2 ACTIVE" else "T1+T2 • ${selectedCountry.label}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isAnyTabRunning) NeonGreen else NeonBlue,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Surface(
-                                shape = CircleShape,
-                                color = NeonBlueContainer,
-                                border = BorderStroke(0.75.dp, NeonBlue.copy(alpha = 0.45f)),
-                            ) {
-                                Text(
-                                    text = "T1+T2",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = NeonBlue,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                )
-                            }
                         }
-                        Text(
-                            text = if (isAnyTabRunning) "DUAL ENGINE ACTIVE" else "READY • ${selectedCountry.label}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (isAnyTabRunning) NeonGreen else TextMuted,
-                        )
                     }
                 }
 

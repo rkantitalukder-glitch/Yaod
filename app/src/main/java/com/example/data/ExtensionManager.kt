@@ -352,14 +352,128 @@ class ExtensionManager(private val context: Context) {
 
     fun hasEnabledExtensions(): Boolean = listExtensions().any { it.enabled }
 
-    fun hasIframeMatchingExtension(url: String): Boolean {
+    fun matchesContentScriptRule(
+        extId: String,
+        ruleIndex: Int,
+        url: String,
+        isTopFrame: Boolean,
+    ): Boolean {
         if (!url.startsWith("http://") && !url.startsWith("https://")) return false
-        return listExtensions().any { ext ->
-            ext.enabled && ext.contentScripts.any { cs ->
-                (cs.allFrames || isKnownCaptchaFrameUrl(url)) &&
-                    cs.matches.any { pattern -> matchesUrlPattern(url, pattern) }
+        val ext = listExtensions().firstOrNull { it.id == extId && it.enabled } ?: return false
+        val cs = ext.contentScripts.getOrNull(ruleIndex) ?: return false
+        if (!isTopFrame && !cs.allFrames && !isKnownCaptchaFrameUrl(url)) return false
+        return cs.matches.any { pattern -> matchesUrlPattern(url, pattern) }
+    }
+
+    /**
+     * Builds Chromium native addDocumentStartJavaScript payloads for each enabled extension's
+     * content_scripts rules. Executes inside both top frames and cross-origin iframes (reCAPTCHA,
+     * hCaptcha, Turnstile) without touching network requests or hitting eval() CSP blocks.
+     */
+    fun buildDocumentStartScripts(tabIndex: Int): List<Pair<String, String>> {
+        val enabled = listExtensions().filter { it.enabled }
+        if (enabled.isEmpty()) return emptyList()
+
+        val out = mutableListOf<Pair<String, String>>()
+        for (ext in enabled) {
+            val baseDir = File(ext.folderPath)
+            if (!baseDir.exists()) continue
+
+            ext.contentScripts.forEachIndexed { ruleIndex, cs ->
+                val shim = buildExtensionChromeShimJs(ext, tabIndex, "(window.top === window ? 0 : 1)")
+                val bodySb = StringBuilder()
+                for (cssRel in cs.cssFiles) {
+                    val cleanRel = normalizeRelPath(cssRel)
+                    val cssFile = File(baseDir, cleanRel)
+                    if (cssFile.exists() && cssFile.isFile) {
+                        val cssText = cssFile.readText()
+                        bodySb.append(
+                            """
+                            try {
+                              var __injectCss = function() {
+                                var st = document.createElement('style');
+                                st.textContent = ${JSONObject.quote(cssText)};
+                                (document.head || document.documentElement).appendChild(st);
+                              };
+                              if (document.head || document.documentElement) { __injectCss(); }
+                              else { document.addEventListener('DOMContentLoaded', __injectCss, { once: true }); }
+                            } catch (e) {}
+                            """.trimIndent()
+                        ).append("\n")
+                    }
+                }
+                for (jsRel in cs.jsFiles) {
+                    val cleanRel = normalizeRelPath(jsRel)
+                    val jsFile = File(baseDir, cleanRel)
+                    if (jsFile.exists() && jsFile.isFile) {
+                        val jsText = jsFile.readText()
+                        bodySb.append("try {\n").append(jsText).append(
+                            "\n} catch (e) { if (window.__AndroidExtBridge) { try { window.__AndroidExtBridge.logExt(${JSONObject.quote(ext.name)}, 'Error in $cleanRel: ' + (e && e.message ? e.message : e)); } catch (_) {} } }\n"
+                        )
+                    }
+                }
+
+                val stageName = when (cs.runAt) {
+                    "document_start" -> "document_start"
+                    "document_end" -> "document_end"
+                    else -> "document_idle"
+                }
+
+                val executeBlock = """
+                    var __runRule = function() {
+                      var __ruleFlag = '__ext_rule_${ext.id}_${ruleIndex}';
+                      if (window[__ruleFlag]) return;
+                      window[__ruleFlag] = true;
+                      window['__ext_injected_${ext.id}_${stageName}'] = true;
+                      $shim
+                      var chrome = __extChromeInstance;
+                      $bodySb
+                    };
+                """.trimIndent()
+
+                val scheduler = when (cs.runAt) {
+                    "document_start" -> "__runRule();"
+                    "document_end" -> """
+                        if (document.readyState === 'loading') {
+                          document.addEventListener('DOMContentLoaded', __runRule, { once: true });
+                        } else {
+                          __runRule();
+                        }
+                    """.trimIndent()
+                    else -> """
+                        var __scheduleIdle = function() { setTimeout(__runRule, 30); };
+                        if (document.readyState === 'complete') {
+                          __scheduleIdle();
+                        } else {
+                          window.addEventListener('load', __scheduleIdle, { once: true });
+                          if (document.readyState === 'loading') {
+                            document.addEventListener('DOMContentLoaded', function() { setTimeout(__runRule, 350); }, { once: true });
+                          } else {
+                            setTimeout(__runRule, 350);
+                          }
+                        }
+                    """.trimIndent()
+                }
+
+                val fullScript = """
+                    (function() {
+                      try {
+                        if (!window.__AndroidExtBridge) return;
+                        var __u = String(location.href || '');
+                        if (!__u.startsWith('http://') && !__u.startsWith('https://')) return;
+                        if (!window.__AndroidExtBridge.shouldInjectFrame(__u)) return;
+                        var __isTop = (window.top === window);
+                        if (!window.__AndroidExtBridge.matchesRule(${JSONObject.quote(ext.id)}, $ruleIndex, __u, __isTop)) return;
+                        $executeBlock
+                        $scheduler
+                      } catch (e) {}
+                    })();
+                """.trimIndent()
+
+                out.add(ext.name to fullScript)
             }
         }
+        return out
     }
 
     /**
@@ -470,7 +584,7 @@ class ExtensionManager(private val context: Context) {
         sb.append("  var __extFlag = '__ext_injected_${ext.id}_$stageTag';\n")
         sb.append("  if (window[__extFlag]) return;\n")
         sb.append("  window[__extFlag] = true;\n")
-        sb.append(buildExtensionChromeShimJs(ext, tabIndex, frameId))
+        sb.append(buildExtensionChromeShimJs(ext, tabIndex, frameId.toString()))
         sb.append("  var chrome = __extChromeInstance;\n")
 
         for (cs in scripts) {
@@ -509,7 +623,7 @@ class ExtensionManager(private val context: Context) {
         return sb.toString()
     }
 
-    private fun buildExtensionChromeShimJs(ext: InstalledExtension, tabIndex: Int, frameId: Int): String {
+    private fun buildExtensionChromeShimJs(ext: InstalledExtension, tabIndex: Int, frameIdExpr: String): String {
         val safeStorage = runCatching { JSONObject(ext.storageJson).toString() }.getOrDefault("{}")
         val extIdQuoted = JSONObject.quote(ext.id)
         val extNameQuoted = JSONObject.quote(ext.name)
@@ -677,7 +791,7 @@ class ExtensionManager(private val context: Context) {
                         window.__AndroidExtBridge.sendRuntimeMessage(
                           $extIdQuoted,
                           $tabIndex,
-                          $frameId,
+                          $frameIdExpr,
                           reqId,
                           JSON.stringify(msg === undefined ? null : msg),
                           String(location.href || '')
