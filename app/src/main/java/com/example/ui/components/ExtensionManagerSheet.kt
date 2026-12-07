@@ -1,11 +1,16 @@
 package com.example.ui.components
 
 import android.annotation.SuppressLint
+import android.os.Handler
+import android.os.Looper
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -65,9 +70,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.webkit.WebViewAssetLoader
 import com.example.R
 import com.example.data.ExtensionManager
+import com.example.engine.ExtensionBackgroundHost
+import com.example.engine.OkHttpBridgeClient
 import com.example.model.InstalledExtension
 import com.example.ui.theme.CardElevated
 import com.example.ui.theme.DangerRed
@@ -76,21 +82,22 @@ import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.GlassCardBg
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.NeonBlue
-import com.example.ui.theme.NeonBlueContainer
 import com.example.ui.theme.NeonGreen
-import com.example.ui.theme.NeonGreenContainer
 import com.example.ui.theme.SurfaceDark
 import com.example.ui.theme.TerminalBg
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.File
 
 @Composable
 fun ExtensionManagerDialog(
     extensions: List<InstalledExtension>,
     extensionManager: ExtensionManager,
+    extensionBackgroundHost: ExtensionBackgroundHost,
+    httpClient: OkHttpBridgeClient,
     onDismiss: () -> Unit,
     onPickExtensionFile: () -> Unit,
     onToggleExtension: (String, Boolean) -> Unit,
@@ -254,6 +261,8 @@ fun ExtensionManagerDialog(
         ExtensionSettingsDialog(
             extension = latestExt,
             extensionManager = extensionManager,
+            extensionBackgroundHost = extensionBackgroundHost,
+            httpClient = httpClient,
             onDismiss = { editingExt = null },
             onSaveJson = { updatedJson ->
                 onSaveStorageJson(latestExt.id, updatedJson)
@@ -328,8 +337,13 @@ private fun ExtensionRowCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                val bgBadge = if (ext.backgroundScripts.isNotEmpty() || !ext.backgroundPage.isNullOrBlank()) {
+                    " • BG Worker"
+                } else {
+                    ""
+                }
                 Text(
-                    text = "Active on T1 & T2 • Scripts: ${ext.contentScripts.sumOf { it.jsFiles.size }}",
+                    text = "T1 & T2 + Iframes • ${ext.contentScripts.sumOf { it.jsFiles.size }} script(s)$bgBadge",
                     style = MaterialTheme.typography.labelSmall,
                     color = if (ext.enabled) NeonGreen else TextMuted,
                 )
@@ -382,6 +396,8 @@ private fun ExtensionRowCard(
 private fun ExtensionSettingsDialog(
     extension: InstalledExtension,
     extensionManager: ExtensionManager,
+    extensionBackgroundHost: ExtensionBackgroundHost,
+    httpClient: OkHttpBridgeClient,
     onDismiss: () -> Unit,
     onSaveJson: (String) -> Unit,
 ) {
@@ -468,12 +484,136 @@ private fun ExtensionSettingsDialog(
 
                 if (selectedTab == 0 && htmlRelPath != null) {
                     val settingsWebView = remember(extension.id, htmlRelPath) {
-                        val baseDir = File(extension.folderPath)
-                        val assetLoader = WebViewAssetLoader.Builder()
-                            .addPathHandler("/ext/", WebViewAssetLoader.InternalStoragePathHandler(context, baseDir))
-                            .build()
+                        val mainHandler = Handler(Looper.getMainLooper())
+                        val ioScope = CoroutineScope(Dispatchers.IO)
+                        val baseUrl = "https://appassets.androidplatform.net/${extension.id}/"
+                        val cleanPath = htmlRelPath.removePrefix("./").trimStart('/')
+                        val targetHtmlUrl = "$baseUrl$cleanPath"
 
-                        WebView(context).apply {
+                        lateinit var wvRef: WebView
+
+                        fun buildSettingsShimJs(): String {
+                            val initialData = extensionManager.getExtensionStorage(extension.id)
+                            val safeData = runCatching { JSONObject(initialData).toString() }.getOrDefault("{}")
+                            val extIdQuoted = JSONObject.quote(extension.id)
+                            val manifestJson = extensionManager.getManifestJsonString(extension)
+                            val localesJson = extensionManager.getLocaleMessagesJson(extension)
+
+                            return """
+                                (function() {
+                                  if (window.__metaSettingsBooted) return;
+                                  window.__metaSettingsBooted = true;
+                                  var __cache = $safeData;
+                                  var __manifest = $manifestJson;
+                                  var __locales = $localesJson;
+                                  window.__settingsMsgPending = {};
+                                  window.__settingsFetchPending = {};
+
+                                  window.__resolveSettingsMsg = function(reqId, respJson) {
+                                    var p = window.__settingsMsgPending[reqId];
+                                    if (!p) return;
+                                    delete window.__settingsMsgPending[reqId];
+                                    var parsed = {};
+                                    try { parsed = respJson ? JSON.parse(respJson) : {}; } catch (e) {}
+                                    if (typeof p.cb === 'function') { try { p.cb(parsed); } catch (e) {} }
+                                    p.resolve(parsed);
+                                  };
+
+                                  window.__resolveSettingsFetch = function(reqId, respJson, isErr) {
+                                    var p = window.__settingsFetchPending[reqId];
+                                    if (!p) return;
+                                    delete window.__settingsFetchPending[reqId];
+                                    if (isErr) { p.reject(new Error('Fetch error')); return; }
+                                    try {
+                                      var data = JSON.parse(respJson);
+                                      var binStr = atob(data.bodyBase64 || '');
+                                      var bytes = new Uint8Array(binStr.length);
+                                      for (var i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+                                      p.resolve(new Response(bytes, {
+                                        status: data.status || 200,
+                                        statusText: data.statusText || 'OK',
+                                        headers: new Headers(data.headers || {})
+                                      }));
+                                    } catch (e) { p.reject(e); }
+                                  };
+
+                                  var _natFetch = window.fetch.bind(window);
+                                  window.fetch = function(input, init) {
+                                    var url = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+                                    if (!url.startsWith('http://') && !url.startsWith('https://')) return _natFetch(input, init);
+                                    if (url.startsWith('https://appassets.androidplatform.net/')) return _natFetch(input, init);
+                                    init = init || {};
+                                    var method = (init.method || 'GET').toUpperCase();
+                                    var hdrs = init.headers ? Object.assign({}, init.headers) : {};
+                                    var bodyStr = init.body ? String(init.body) : '';
+                                    return new Promise(function(resolve, reject) {
+                                      var reqId = 'sf_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+                                      window.__settingsFetchPending[reqId] = { resolve: resolve, reject: reject };
+                                      window.__ExtSettingsBridge.httpFetch(reqId, url, method, JSON.stringify(hdrs), bodyStr);
+                                    });
+                                  };
+
+                                  var __mkArea = function() {
+                                    return {
+                                      get: function(keys, cb) {
+                                        try { __cache = JSON.parse(window.__ExtSettingsBridge.storageGet($extIdQuoted) || '{}'); } catch (e) {}
+                                        var out = {};
+                                        if (!keys) out = Object.assign({}, __cache);
+                                        else if (Array.isArray(keys)) keys.forEach(function(k) { if (k in __cache) out[k] = __cache[k]; });
+                                        else if (typeof keys === 'string') { if (keys in __cache) out[keys] = __cache[keys]; }
+                                        else if (typeof keys === 'object') {
+                                          Object.keys(keys).forEach(function(k) { out[k] = (k in __cache) ? __cache[k] : keys[k]; });
+                                        }
+                                        if (typeof cb === 'function') { try { cb(out); } catch (e) {} }
+                                        return Promise.resolve(out);
+                                      },
+                                      set: function(items, cb) {
+                                        try { __cache = JSON.parse(window.__ExtSettingsBridge.storageSet($extIdQuoted, JSON.stringify(items || {})) || '{}'); } catch (e) {}
+                                        if (typeof cb === 'function') { try { cb(); } catch (e) {} }
+                                        return Promise.resolve();
+                                      },
+                                      remove: function(keys, cb) {
+                                        try { __cache = JSON.parse(window.__ExtSettingsBridge.storageRemove($extIdQuoted, JSON.stringify(keys)) || '{}'); } catch (e) {}
+                                        if (typeof cb === 'function') { try { cb(); } catch (e) {} }
+                                        return Promise.resolve();
+                                      }
+                                    };
+                                  };
+                                  var __area = __mkArea();
+                                  window.chrome = {
+                                    storage: { local: __area, sync: __area, session: __area, onChanged: { addListener: function() {} } },
+                                    runtime: {
+                                      id: $extIdQuoted,
+                                      lastError: null,
+                                      getManifest: function() { return __manifest; },
+                                      getURL: function(p) { return ${JSONObject.quote(baseUrl)} + String(p || '').replace(/^\.\//, '').replace(/^\/+/, ''); },
+                                      sendMessage: function(extOrMsg, msgOrCb, maybeCb) {
+                                        var msg = extOrMsg;
+                                        var cb = typeof msgOrCb === 'function' ? msgOrCb : maybeCb;
+                                        if (typeof extOrMsg === 'string' && msgOrCb !== undefined && typeof msgOrCb !== 'function') msg = msgOrCb;
+                                        return new Promise(function(resolve) {
+                                          var reqId = 'smsg_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+                                          window.__settingsMsgPending[reqId] = { cb: cb, resolve: resolve };
+                                          window.__ExtSettingsBridge.sendRuntimeMessage($extIdQuoted, reqId, JSON.stringify(msg || {}));
+                                        });
+                                      },
+                                      onMessage: { addListener: function() {} }
+                                    },
+                                    i18n: {
+                                      getMessage: function(k) { return (__locales[k] && __locales[k].message) || ''; },
+                                      getUILanguage: function() { return navigator.language || 'en'; }
+                                    },
+                                    tabs: {
+                                      query: function(q, cb) { var t = [{ id: 1, active: true }]; if (cb) cb(t); return Promise.resolve(t); },
+                                      sendMessage: function(id, m, cb) { if (cb) cb({}); return Promise.resolve({}); }
+                                    },
+                                    extension: { getURL: function(p) { return window.chrome.runtime.getURL(p); } }
+                                  };
+                                })();
+                            """.trimIndent()
+                        }
+
+                        wvRef = WebView(context).apply {
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
                             settings.allowFileAccess = false
@@ -489,6 +629,7 @@ private fun ExtensionSettingsDialog(
                                 @JavascriptInterface
                                 fun storageSet(extId: String, itemsJson: String): String {
                                     val merged = extensionManager.mergeExtensionStorage(extId, itemsJson)
+                                    extensionBackgroundHost.notifyStorageChanged(extId, itemsJson)
                                     storageText = runCatching { JSONObject(merged).toString(2) }.getOrDefault(merged)
                                     return merged
                                 }
@@ -499,89 +640,81 @@ private fun ExtensionSettingsDialog(
                                     storageText = runCatching { JSONObject(updated).toString(2) }.getOrDefault(updated)
                                     return updated
                                 }
+
+                                @JavascriptInterface
+                                fun sendRuntimeMessage(extId: String, reqId: String, msgJson: String) {
+                                    extensionBackgroundHost.dispatchRuntimeMessage(
+                                        extId = extId,
+                                        tabIndex = 1,
+                                        frameId = 0,
+                                        reqId = reqId,
+                                        msgJson = msgJson,
+                                        senderUrl = targetHtmlUrl,
+                                        directCallback = { respJson ->
+                                            val js = "if (typeof window.__resolveSettingsMsg === 'function') { " +
+                                                "window.__resolveSettingsMsg(${JSONObject.quote(reqId)}, ${JSONObject.quote(respJson)}); }"
+                                            mainHandler.post { wvRef.evaluateJavascript(js, null) }
+                                        }
+                                    )
+                                }
+
+                                @JavascriptInterface
+                                fun httpFetch(reqId: String, url: String, method: String, headersJson: String, body: String) {
+                                    ioScope.launch {
+                                        try {
+                                            val res = httpClient.executeFetch(url, method, headersJson, body)
+                                            val js = "if (typeof window.__resolveSettingsFetch === 'function') { " +
+                                                "window.__resolveSettingsFetch(${JSONObject.quote(reqId)}, ${JSONObject.quote(res.toString())}, false); }"
+                                            mainHandler.post { wvRef.evaluateJavascript(js, null) }
+                                        } catch (e: Exception) {
+                                            val js = "if (typeof window.__resolveSettingsFetch === 'function') { " +
+                                                "window.__resolveSettingsFetch(${JSONObject.quote(reqId)}, '{}', true); }"
+                                            mainHandler.post { wvRef.evaluateJavascript(js, null) }
+                                        }
+                                    }
+                                }
                             }
                             addJavascriptInterface(bridge, "__ExtSettingsBridge")
-
-                            val injectSettingsShim = { view: WebView? ->
-                                val initialData = extensionManager.getExtensionStorage(extension.id)
-                                val safeData = runCatching { JSONObject(initialData).toString() }.getOrDefault("{}")
-                                val extIdQuoted = JSONObject.quote(extension.id)
-                                val shimJs = """
-                                    (function() {
-                                      if (!window.chrome) window.chrome = {};
-                                      var __cache = $safeData;
-                                      var __mkArea = function() {
-                                        return {
-                                          get: function(keys, cb) {
-                                            try {
-                                              __cache = JSON.parse(window.__ExtSettingsBridge.storageGet($extIdQuoted) || '{}');
-                                            } catch (e) {}
-                                            var out = {};
-                                            if (!keys) out = Object.assign({}, __cache);
-                                            else if (Array.isArray(keys)) keys.forEach(function(k) { if (k in __cache) out[k] = __cache[k]; });
-                                            else if (typeof keys === 'string') { if (keys in __cache) out[keys] = __cache[keys]; }
-                                            else if (typeof keys === 'object') {
-                                              Object.keys(keys).forEach(function(k) { out[k] = (k in __cache) ? __cache[k] : keys[k]; });
-                                            }
-                                            if (typeof cb === 'function') { try { cb(out); } catch (e) {} }
-                                            return Promise.resolve(out);
-                                          },
-                                          set: function(items, cb) {
-                                            try {
-                                              __cache = JSON.parse(window.__ExtSettingsBridge.storageSet($extIdQuoted, JSON.stringify(items || {})) || '{}');
-                                            } catch (e) {}
-                                            if (typeof cb === 'function') { try { cb(); } catch (e) {} }
-                                            return Promise.resolve();
-                                          },
-                                          remove: function(keys, cb) {
-                                            try {
-                                              __cache = JSON.parse(window.__ExtSettingsBridge.storageRemove($extIdQuoted, JSON.stringify(keys)) || '{}');
-                                            } catch (e) {}
-                                            if (typeof cb === 'function') { try { cb(); } catch (e) {} }
-                                            return Promise.resolve();
-                                          }
-                                        };
-                                      };
-                                      window.chrome.storage = {
-                                        local: __mkArea(),
-                                        sync: __mkArea(),
-                                        onChanged: { addListener: function() {} }
-                                      };
-                                      window.chrome.runtime = window.chrome.runtime || {
-                                        id: $extIdQuoted,
-                                        lastError: null,
-                                        getURL: function(p) { return 'https://appassets.androidplatform.net/ext/' + String(p || '').replace(/^\/+/, ''); },
-                                        sendMessage: function(m, cb) { if (typeof cb === 'function') cb({}); return Promise.resolve({}); },
-                                        onMessage: { addListener: function() {} }
-                                      };
-                                    })();
-                                """.trimIndent()
-                                view?.evaluateJavascript(shimJs, null)
-                            }
 
                             webViewClient = object : WebViewClient() {
                                 override fun shouldInterceptRequest(
                                     view: WebView?,
                                     request: WebResourceRequest?,
                                 ): WebResourceResponse? {
-                                    val uri = request?.url ?: return null
-                                    return assetLoader.shouldInterceptRequest(uri)
-                                }
-
-                                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                                    super.onPageStarted(view, url, favicon)
-                                    injectSettingsShim(view)
-                                }
-
-                                override fun onPageFinished(view: WebView?, url: String?) {
-                                    super.onPageFinished(view, url)
-                                    injectSettingsShim(view)
+                                    val reqUrl = request?.url?.toString() ?: return null
+                                    if (reqUrl.startsWith("https://appassets.androidplatform.net/ext_")) {
+                                        val resp = extensionManager.interceptExtensionAssetRequest(reqUrl) ?: return null
+                                        if (resp.mimeType.contains("html", ignoreCase = true)) {
+                                            val htmlText = resp.data.bufferedReader().use { it.readText() }
+                                            val safeShim = buildSettingsShimJs()
+                                                .replace(Regex("</script", RegexOption.IGNORE_CASE), "<\\/script")
+                                            val scriptTag = "<script>\n$safeShim\n</script>"
+                                            val headRegex = Regex("<head(?:\\s[^>]*)?>", RegexOption.IGNORE_CASE)
+                                            val headMatch = headRegex.find(htmlText)
+                                            val modified = if (headMatch != null) {
+                                                val p = headMatch.range.last + 1
+                                                htmlText.substring(0, p) + scriptTag + htmlText.substring(p)
+                                            } else {
+                                                scriptTag + htmlText
+                                            }
+                                            return WebResourceResponse(
+                                                "text/html",
+                                                "utf-8",
+                                                resp.statusCode,
+                                                resp.reasonPhrase,
+                                                resp.responseHeaders,
+                                                ByteArrayInputStream(modified.toByteArray(Charsets.UTF_8)),
+                                            )
+                                        }
+                                        return resp
+                                    }
+                                    return null
                                 }
                             }
 
-                            val cleanPath = htmlRelPath.trimStart('/')
-                            loadUrl("https://appassets.androidplatform.net/ext/$cleanPath")
+                            loadUrl(targetHtmlUrl)
                         }
+                        wvRef
                     }
 
                     DisposableEffect(settingsWebView) {

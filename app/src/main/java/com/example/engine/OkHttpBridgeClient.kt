@@ -9,10 +9,20 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
+data class InterceptedHttpResponse(
+    val code: Int,
+    val reasonPhrase: String,
+    val mimeType: String,
+    val encoding: String,
+    val headers: Map<String, String>,
+    val setCookies: List<String>,
+    val bodyBytes: ByteArray,
+)
+
 class OkHttpBridgeClient(private val context: Context) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
@@ -97,5 +107,60 @@ class OkHttpBridgeClient(private val context: Context) {
                 put("bodyBase64", Base64.encodeToString(respBytes, Base64.NO_WRAP))
             }
         }
+    }
+
+    fun fetchForWebView(
+        url: String,
+        requestHeaders: Map<String, String>?,
+        cookieHeader: String?,
+    ): InterceptedHttpResponse? {
+        return runCatching {
+            val reqBuilder = Request.Builder().url(url).get()
+            requestHeaders?.forEach { (k, v) ->
+                if (
+                    !k.equals("Accept-Encoding", ignoreCase = true) &&
+                    !k.equals("Host", ignoreCase = true) &&
+                    !k.equals("Content-Length", ignoreCase = true)
+                ) {
+                    reqBuilder.header(k, v)
+                }
+            }
+            if (!cookieHeader.isNullOrBlank()) {
+                reqBuilder.header("Cookie", cookieHeader)
+            }
+
+            client.newCall(reqBuilder.build()).execute().use { response ->
+                val rawCt = response.header("Content-Type") ?: "text/html; charset=utf-8"
+                val mime = rawCt.substringBefore(";").trim().ifBlank { "text/html" }
+                val charset = rawCt.substringAfter("charset=", "utf-8")
+                    .substringBefore(";")
+                    .trim()
+                    .ifBlank { "utf-8" }
+                val headerMap = LinkedHashMap<String, String>()
+                for (name in response.headers.names()) {
+                    val lower = name.lowercase()
+                    if (
+                        lower != "content-security-policy" &&
+                        lower != "content-security-policy-report-only" &&
+                        lower != "x-frame-options" &&
+                        lower != "content-length" &&
+                        lower != "content-encoding"
+                    ) {
+                        headerMap[name] = response.header(name) ?: ""
+                    }
+                }
+                val setCookies = response.headers("Set-Cookie")
+                val bytes = response.body?.bytes() ?: ByteArray(0)
+                InterceptedHttpResponse(
+                    code = response.code,
+                    reasonPhrase = response.message.ifBlank { "OK" },
+                    mimeType = mime,
+                    encoding = charset,
+                    headers = headerMap,
+                    setCookies = setCookies,
+                    bodyBytes = bytes,
+                )
+            }
+        }.getOrNull()
     }
 }

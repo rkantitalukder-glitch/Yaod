@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.AutomationStorage
 import com.example.data.ExtensionManager
 import com.example.data.VaultExporter
+import com.example.engine.ExtensionBackgroundHost
 import com.example.engine.OkHttpBridgeClient
 import com.example.engine.TabAutomationEngine
 import com.example.model.CountryOption
@@ -24,7 +25,7 @@ import kotlinx.coroutines.launch
 class MetaAutoViewModel(application: Application) : AndroidViewModel(application) {
     private val storage = AutomationStorage(application)
     val extensionManager = ExtensionManager(application)
-    private val httpClient = OkHttpBridgeClient(application)
+    val httpClient = OkHttpBridgeClient(application)
 
     private val _password = MutableStateFlow(storage.getSavedPassword())
     val password: StateFlow<String> = _password.asStateFlow()
@@ -49,11 +50,23 @@ class MetaAutoViewModel(application: Application) : AndroidViewModel(application
         _statusBanner.value = msg
     }
 
+    val extensionBackgroundHost = ExtensionBackgroundHost(
+        context = application,
+        extensionManager = extensionManager,
+        httpClient = httpClient,
+        onStorageUpdatedByExtension = {
+            _extensions.value = extensionManager.listExtensions()
+        },
+    ).apply {
+        syncExtensions(_extensions.value)
+    }
+
     val tab1Engine = TabAutomationEngine(
         context = application,
         tabIndex = 1,
         storage = storage,
         extensionManager = extensionManager,
+        extensionBackgroundHost = extensionBackgroundHost,
         httpClient = httpClient,
         onVaultChanged = refreshVaultCallback,
         onDownloadNotification = notifyBannerCallback,
@@ -64,6 +77,7 @@ class MetaAutoViewModel(application: Application) : AndroidViewModel(application
         tabIndex = 2,
         storage = storage,
         extensionManager = extensionManager,
+        extensionBackgroundHost = extensionBackgroundHost,
         httpClient = httpClient,
         onVaultChanged = refreshVaultCallback,
         onDownloadNotification = notifyBannerCallback,
@@ -131,7 +145,9 @@ class MetaAutoViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch(Dispatchers.IO) {
             val res = extensionManager.importFromUri(uri)
             res.onSuccess { ext ->
-                _extensions.value = extensionManager.listExtensions()
+                val list = extensionManager.listExtensions()
+                _extensions.value = list
+                extensionBackgroundHost.syncExtensions(list)
                 _statusBanner.value = "Added extension: ${ext.name} (active on T1 & T2)"
                 tab1Engine.triggerManualExtensionReinject()
                 tab2Engine.triggerManualExtensionReinject()
@@ -142,7 +158,9 @@ class MetaAutoViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun toggleExtension(id: String, enabled: Boolean) {
-        _extensions.value = extensionManager.setExtensionEnabled(id, enabled)
+        val updated = extensionManager.setExtensionEnabled(id, enabled)
+        _extensions.value = updated
+        extensionBackgroundHost.syncExtensions(updated)
         if (enabled) {
             tab1Engine.triggerManualExtensionReinject()
             tab2Engine.triggerManualExtensionReinject()
@@ -150,18 +168,23 @@ class MetaAutoViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun deleteExtension(id: String) {
-        _extensions.value = extensionManager.deleteExtension(id)
+        val updated = extensionManager.deleteExtension(id)
+        _extensions.value = updated
+        extensionBackgroundHost.syncExtensions(updated)
         _statusBanner.value = "Removed extension."
     }
 
     fun updateExtensionStorage(id: String, storageJson: String) {
-        _extensions.value = extensionManager.updateExtensionStorage(id, storageJson)
+        val updated = extensionManager.updateExtensionStorage(id, storageJson)
+        _extensions.value = updated
+        extensionBackgroundHost.notifyStorageChanged(id, storageJson)
         _statusBanner.value = "Extension settings saved for T1 & T2."
         tab1Engine.triggerManualExtensionReinject()
         tab2Engine.triggerManualExtensionReinject()
     }
 
     fun reinjectExtensionsNow() {
+        extensionBackgroundHost.syncExtensions(_extensions.value)
         tab1Engine.triggerManualExtensionReinject()
         tab2Engine.triggerManualExtensionReinject()
         _statusBanner.value = "Re-injected enabled extensions into both tabs."
@@ -194,5 +217,6 @@ class MetaAutoViewModel(application: Application) : AndroidViewModel(application
         super.onCleared()
         tab1Engine.destroy()
         tab2Engine.destroy()
+        extensionBackgroundHost.destroy()
     }
 }

@@ -143,6 +143,16 @@ fun MetaAutoAppScreen(
                     .size(1.dp)
                     .alpha(0f),
             )
+            AndroidView(
+                factory = {
+                    val container = vm.extensionBackgroundHost.hostContainer
+                    (container.parent as? ViewGroup)?.removeView(container)
+                    container
+                },
+                modifier = Modifier
+                    .size(1.dp)
+                    .alpha(0f),
+            )
 
             Column(
                 modifier = Modifier
@@ -253,6 +263,8 @@ fun MetaAutoAppScreen(
         ExtensionManagerDialog(
             extensions = extensions,
             extensionManager = vm.extensionManager,
+            extensionBackgroundHost = vm.extensionBackgroundHost,
+            httpClient = vm.httpClient,
             onDismiss = { showExtensionsDialog = false },
             onPickExtensionFile = {
                 extensionPickerLauncher.launch(arrayOf("*/*"))

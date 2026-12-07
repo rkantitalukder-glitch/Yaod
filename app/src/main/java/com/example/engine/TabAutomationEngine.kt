@@ -53,6 +53,7 @@ class TabAutomationEngine(
     val tabIndex: Int,
     private val storage: AutomationStorage,
     private val extensionManager: ExtensionManager,
+    private val extensionBackgroundHost: ExtensionBackgroundHost,
     private val httpClient: OkHttpBridgeClient,
     private val onVaultChanged: () -> Unit,
     private val onDownloadNotification: (String) -> Unit,
@@ -79,6 +80,47 @@ class TabAutomationEngine(
     val controllerWebView: WebView = createControllerWebView()
 
     init {
+        extensionBackgroundHost.registerTab(
+            ExtensionBackgroundHost.TabCallbacks(
+                tabIndex = tabIndex,
+                currentUrlProvider = { currentUrl },
+                deliverReply = { reqId, respJson ->
+                    val js = """
+                        (function() {
+                          var reqId = ${JSONObject.quote(reqId)};
+                          var respJson = ${JSONObject.quote(respJson)};
+                          if (typeof window.__metaExtDeliverReply === 'function') {
+                            window.__metaExtDeliverReply(reqId, respJson);
+                          }
+                          try {
+                            var frms = document.querySelectorAll('iframe');
+                            for (var i = 0; i < frms.length; i++) {
+                              try {
+                                frms[i].contentWindow.postMessage({
+                                  __metaExtReply: true,
+                                  reqId: reqId,
+                                  respJson: respJson
+                                }, '*');
+                              } catch (e) {}
+                            }
+                          } catch (e) {}
+                        })();
+                    """.trimIndent()
+                    mainHandler.post { targetWebView.evaluateJavascript(js, null) }
+                },
+                deliverTabMessage = { extId, msgJson ->
+                    val senderJson = JSONObject().apply {
+                        put("id", extId)
+                        put("tab", buildTabJson(tabIndex))
+                    }.toString()
+                    val js = "if (typeof window.__metaExtDispatchRuntimeMessage === 'function') { " +
+                        "window.__metaExtDispatchRuntimeMessage(${JSONObject.quote(extId)}, " +
+                        "${JSONObject.quote(msgJson)}, ${JSONObject.quote(senderJson)}); }"
+                    mainHandler.post { targetWebView.evaluateJavascript(js, null) }
+                },
+                appendLog = { msg -> appendLocalLog(msg) },
+            )
+        )
         loadController()
     }
 
@@ -132,6 +174,7 @@ class TabAutomationEngine(
         }
 
         wv.addJavascriptInterface(TargetExecBridge(), "__AndroidExecBridge")
+        wv.addJavascriptInterface(ExtBridge(), "__AndroidExtBridge")
 
         wv.webChromeClient = object : WebChromeClient() {
             override fun onCreateWindow(
@@ -161,10 +204,59 @@ class TabAutomationEngine(
                 view: WebView?,
                 request: WebResourceRequest?,
             ): WebResourceResponse? {
-                if (mediaBlockEnabled && request != null) {
-                    val urlLower = request.url.toString().lowercase()
+                if (request == null) return super.shouldInterceptRequest(view, null as WebResourceRequest?)
+                val reqUrl = request.url.toString()
+
+                if (reqUrl.startsWith("https://appassets.androidplatform.net/ext_")) {
+                    extensionManager.interceptExtensionAssetRequest(reqUrl)?.let { return it }
+                }
+
+                if (mediaBlockEnabled) {
+                    val urlLower = reqUrl.lowercase()
                     if (urlLower.endsWith(".mp4") || urlLower.endsWith(".webm") || urlLower.endsWith(".mp3")) {
                         return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                    }
+                }
+
+                if (
+                    !request.isForMainFrame &&
+                    extensionManager.hasEnabledExtensions() &&
+                    isHtmlIframeRequest(request, reqUrl) &&
+                    extensionManager.hasIframeMatchingExtension(reqUrl)
+                ) {
+                    val bundle = extensionManager.buildIframeScriptBundleForUrl(reqUrl, tabIndex)
+                    if (!bundle.isNullOrBlank()) {
+                        val cm = getCookieManager()
+                        val cookieHeader = runCatching { cm.getCookie(reqUrl) }.getOrNull()
+                        val resp = httpClient.fetchForWebView(reqUrl, request.requestHeaders, cookieHeader)
+                        if (resp != null) {
+                            resp.setCookies.forEach { cookieLine ->
+                                runCatching { cm.setCookie(reqUrl, cookieLine) }
+                            }
+                            if (resp.mimeType.contains("html", ignoreCase = true)) {
+                                val charset = runCatching { java.nio.charset.Charset.forName(resp.encoding) }
+                                    .getOrDefault(Charsets.UTF_8)
+                                val htmlText = String(resp.bodyBytes, charset)
+                                val injectedHtml = injectScriptIntoHtml(htmlText, bundle)
+                                return WebResourceResponse(
+                                    "text/html",
+                                    "utf-8",
+                                    resp.code,
+                                    resp.reasonPhrase,
+                                    resp.headers,
+                                    ByteArrayInputStream(injectedHtml.toByteArray(Charsets.UTF_8)),
+                                )
+                            } else {
+                                return WebResourceResponse(
+                                    resp.mimeType,
+                                    resp.encoding,
+                                    resp.code,
+                                    resp.reasonPhrase,
+                                    resp.headers,
+                                    ByteArrayInputStream(resp.bodyBytes),
+                                )
+                            }
+                        }
                     }
                 }
                 return super.shouldInterceptRequest(view, request)
@@ -211,6 +303,7 @@ class TabAutomationEngine(
                     null
                 )
 
+                injectExtensions(safeUrl, "document_start")
                 injectExtensions(safeUrl, "document_end")
                 injectExtensions(safeUrl, "document_idle")
                 dispatchTabUpdatedToController("complete", safeUrl)
@@ -317,7 +410,7 @@ class TabAutomationEngine(
 
     private fun injectExtensions(url: String, stage: String, force: Boolean = false) {
         if (!url.startsWith("http://") && !url.startsWith("https://")) return
-        val payloads = extensionManager.buildInjectionPayloadsForUrl(url, stage)
+        val payloads = extensionManager.buildInjectionPayloadsForUrl(url, stage, tabIndex)
         if (payloads.isEmpty()) return
         mainHandler.post {
             for ((_, jsCode) in payloads) {
@@ -329,6 +422,48 @@ class TabAutomationEngine(
                 targetWebView.evaluateJavascript(finalCode, null)
             }
         }
+    }
+
+    private fun isHtmlIframeRequest(request: WebResourceRequest, url: String): Boolean {
+        val headers = request.requestHeaders ?: emptyMap()
+        val secDest = headers.entries.firstOrNull { it.key.equals("Sec-Fetch-Dest", ignoreCase = true) }?.value ?: ""
+        if (secDest.equals("iframe", ignoreCase = true) ||
+            secDest.equals("frame", ignoreCase = true) ||
+            secDest.equals("document", ignoreCase = true)
+        ) {
+            return true
+        }
+        val accept = headers.entries.firstOrNull { it.key.equals("Accept", ignoreCase = true) }?.value ?: ""
+        if (accept.contains("text/html", ignoreCase = true)) {
+            return true
+        }
+        val lower = url.substringBefore('?').lowercase()
+        val isStatic = lower.endsWith(".js") || lower.endsWith(".css") || lower.endsWith(".png") ||
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".gif") ||
+            lower.endsWith(".svg") || lower.endsWith(".webp") || lower.endsWith(".woff2") ||
+            lower.endsWith(".woff") || lower.endsWith(".json") || lower.endsWith(".wasm")
+        return !isStatic && (
+            lower.contains("recaptcha") ||
+                lower.contains("hcaptcha") ||
+                lower.contains("turnstile") ||
+                lower.contains("challenges.cloudflare") ||
+                lower.contains("arkose")
+            )
+    }
+
+    private fun injectScriptIntoHtml(html: String, scriptJs: String): String {
+        val tag = "<script data-meta-ext=\"1\">\n$scriptJs\n</script>"
+        val headMatch = Regex("<head(?:\\s[^>]*)?>", RegexOption.IGNORE_CASE).find(html)
+        if (headMatch != null) {
+            val pos = headMatch.range.last + 1
+            return html.substring(0, pos) + tag + html.substring(pos)
+        }
+        val htmlMatch = Regex("<html(?:\\s[^>]*)?>", RegexOption.IGNORE_CASE).find(html)
+        if (htmlMatch != null) {
+            val pos = htmlMatch.range.last + 1
+            return html.substring(0, pos) + tag + html.substring(pos)
+        }
+        return tag + html
     }
 
     private fun sendControllerCommand(msg: JSONObject) {
@@ -404,6 +539,53 @@ class TabAutomationEngine(
         @JavascriptInterface
         fun onExecResult(callId: String, resultJson: String, isError: Boolean) {
             resolveBridgeCall(callId, resultJson, isError)
+        }
+    }
+
+    private inner class ExtBridge {
+        @JavascriptInterface
+        fun sendRuntimeMessage(
+            extId: String,
+            fromTabIndex: Int,
+            frameId: Int,
+            reqId: String,
+            msgJson: String,
+            senderUrl: String,
+        ) {
+            extensionBackgroundHost.dispatchRuntimeMessage(
+                extId = extId,
+                tabIndex = fromTabIndex,
+                frameId = frameId,
+                reqId = reqId,
+                msgJson = msgJson,
+                senderUrl = senderUrl,
+            )
+        }
+
+        @JavascriptInterface
+        fun pollReply(reqId: String): String {
+            return extensionBackgroundHost.pollReply(reqId) ?: ""
+        }
+
+        @JavascriptInterface
+        fun storageGet(extId: String): String {
+            return extensionManager.getExtensionStorage(extId)
+        }
+
+        @JavascriptInterface
+        fun storageSet(extId: String, itemsJson: String) {
+            extensionManager.mergeExtensionStorage(extId, itemsJson)
+            extensionBackgroundHost.notifyStorageChanged(extId, itemsJson)
+        }
+
+        @JavascriptInterface
+        fun storageRemove(extId: String, keysJson: String) {
+            extensionManager.removeExtensionStorageKeys(extId, keysJson)
+        }
+
+        @JavascriptInterface
+        fun logExt(extName: String, message: String) {
+            appendLocalLog("[EXT:$extName] $message")
         }
     }
 

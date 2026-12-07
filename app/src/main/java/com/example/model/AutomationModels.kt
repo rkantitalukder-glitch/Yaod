@@ -81,6 +81,11 @@ data class InstalledExtension(
     val popupPath: String? = null,
     val optionsPath: String? = null,
     val contentScripts: List<ExtensionContentScript> = emptyList(),
+    val backgroundScripts: List<String> = emptyList(),
+    val backgroundPage: String? = null,
+    val backgroundIsModule: Boolean = false,
+    val webAccessibleResources: List<String> = emptyList(),
+    val defaultLocale: String? = null,
     val storageJson: String = "{}",
 )
 
