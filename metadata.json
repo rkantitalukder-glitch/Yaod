@@ -1,0 +1,6 @@
+{
+  "name": "Meta Auto",
+  "description": "Dual-tab WebView automation studio with conditional terminal monitor, TOTP 2FA, XLSX vault export, and manual captcha extension loader.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

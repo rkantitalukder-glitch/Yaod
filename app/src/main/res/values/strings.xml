@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">Meta Auto</string>
+    <string name="brand_subtitle">PRO AUTOMATION</string>
+    <string name="password_label">Account Password</string>
+    <string name="password_hint">Min 6 chars for Meta signup</string>
+    <string name="start_both_tabs">Start Both Tabs</string>
+    <string name="stop_both_tabs">Stop Both Tabs</string>
+    <string name="vault_button">Vault (%1$d)</string>
+    <string name="extensions_button">Ext (%1$d)</string>
+    <string name="terminal_header">T%1$d TERMINAL</string>
+    <string name="browser_header">T%1$d MUSE VIEW</string>
+    <string name="no_logs_yet">Awaiting automation start...</string>
+    <string name="import_extension">Add Extension (.zip / .crx / .js)</string>
+    <string name="reinject_both">Re-inject T1 &amp; T2</string>
+    <string name="export_xlsx">Download meta_vault.xlsx</string>
+    <string name="clear_vault">Clear Vault</string>
+</resources>
